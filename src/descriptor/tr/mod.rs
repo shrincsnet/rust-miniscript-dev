@@ -560,9 +560,9 @@ mod tests {
     fn tr_rejects_raw_pkh_leaf() {
         let hash = "1111111111111111111111111111111111111111";
         for desc in [
-            format!("tr(acc0,c:expr_raw_pkh({hash}))"),
-            format!("tr(acc0,{{pk(acc1),c:expr_raw_pkh({hash})}})"),
-            format!("tr(acc0,{{pk(acc1),and_v(v:pk(acc2),c:expr_raw_pkh({hash}))}})"),
+            format!("tr(acc0,expr_raw_pkh({hash}))"),
+            format!("tr(acc0,{{pk(acc1),expr_raw_pkh({hash})}})"),
+            format!("tr(acc0,{{pk(acc1),and_v(v:pk(acc2),expr_raw_pkh({hash}))}})"),
         ] {
             assert!(
                 matches!(

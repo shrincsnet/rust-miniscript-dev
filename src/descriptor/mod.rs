@@ -1293,6 +1293,41 @@ mod tests {
         roundtrip_descriptor("wsh(c:pk_k())");
         roundtrip_descriptor("c:pk_h()");
     }
+
+    #[test]
+    fn raw_pkh_display_roundtrip() {
+        let g = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let pk = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+        let h = PublicKey::from_str(pk).unwrap().pubkey_hash();
+        for (raw, keyed) in [
+            (format!("wsh(expr_raw_pkh({h}))"), format!("wsh(pkh({pk}))")),
+            (format!("sh(wsh(expr_raw_pkh({h})))"), format!("sh(wsh(pkh({pk})))")),
+            (format!("sh(expr_raw_pkh({h}))"), format!("sh(pkh({pk}))")),
+            (
+                format!("wsh(and_v(v:expr_raw_pkh({h}),pk({g})))"),
+                format!("wsh(and_v(v:pkh({pk}),pk({g})))"),
+            ),
+            (
+                format!("wsh(c:and_v(v:pk({g}),expr_raw_pk_h({h})))"),
+                format!("wsh(c:and_v(v:pk({g}),pk_h({pk})))"),
+            ),
+            (
+                format!("wsh(c:or_i(pk_k({g}),expr_raw_pk_h({h})))"),
+                format!("wsh(c:or_i(pk_k({g}),pk_h({pk})))"),
+            ),
+        ] {
+            let desc = StdDescriptor::from_str(&raw).unwrap();
+            let shown = desc.to_string();
+            assert_eq!(shown.split('#').next().unwrap(), raw);
+            assert_eq!(StdDescriptor::from_str(&shown).unwrap(), desc, "{raw}");
+            let keyed = StdDescriptor::from_str(&keyed).unwrap();
+            assert_eq!(desc.script_pubkey(), keyed.script_pubkey(), "{raw}");
+        }
+
+        let alias = StdDescriptor::from_str(&format!("wsh(c:expr_raw_pk_h({h}))")).unwrap();
+        assert_eq!(alias, StdDescriptor::from_str(&format!("wsh(expr_raw_pkh({h}))")).unwrap());
+    }
+
     #[test]
     fn parse_descriptor() {
         StdDescriptor::from_str("(").unwrap_err();

@@ -1556,6 +1556,46 @@ mod tests {
         assert!(multi_a_error.is_err());
     }
 
+    #[test]
+    fn inferred_descriptor_keeps_raw_pkh_checksig() {
+        fn push(script: &bitcoin::Script) -> bitcoin::ScriptBuf {
+            let bytes = <&bitcoin::script::PushBytes>::try_from(script.as_bytes()).unwrap();
+            bitcoin::script::Builder::new()
+                .push_slice(bytes)
+                .into_script()
+        }
+
+        let h = "7dd65592d0ab2fe0d0257d571abf032cd9db93dc";
+        for s in [
+            format!("wsh(expr_raw_pkh({h}))"),
+            format!("sh(wsh(expr_raw_pkh({h})))"),
+            format!("sh(expr_raw_pkh({h}))"),
+        ] {
+            let desc = Descriptor::<bitcoin::PublicKey>::from_str(&s).unwrap();
+            let script = desc.explicit_script().unwrap();
+            let (script_sig, witness) = match desc {
+                Descriptor::Wsh(_) => (bitcoin::ScriptBuf::new(), vec![script.to_bytes()]),
+                Descriptor::Sh(_) if s.starts_with("sh(wsh(") => {
+                    (push(&script.to_p2wsh()), vec![script.to_bytes()])
+                }
+                _ => (push(&script), vec![]),
+            };
+            let witness = Witness::from_slice(&witness);
+
+            let spk = desc.script_pubkey();
+            let interpreter = Interpreter::from_txdata(
+                &spk,
+                &script_sig,
+                &witness,
+                Sequence::ZERO,
+                absolute::LockTime::ZERO,
+            )
+            .unwrap();
+            assert_eq!(interpreter.inferred_descriptor_string(), s);
+            assert_eq!(interpreter.inferred_descriptor().unwrap().script_pubkey(), spk, "{s}");
+        }
+    }
+
     // By design there is no support for parse a miniscript with BitcoinKey
     // because it does not implement FromStr
     fn no_checks_ms(ms: &str) -> Miniscript<BitcoinKey, NoChecks> {
