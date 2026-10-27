@@ -195,7 +195,7 @@ mod private {
             }
         }
 
-        /// The `expr_raw_pkh` combinator.
+        /// The `expr_raw_pk_h` combinator.
         pub fn expr_raw_pkh(hash: bitcoin::hashes::hash160::Hash) -> Self {
             Self {
                 node: Terminal::RawPkH(hash),
@@ -1050,10 +1050,17 @@ impl<Pk: FromStrKey, Ctx: ScriptContext> FromTree for Miniscript<Pk, Ctx> {
                 .map_err(From::from)
                 .map_err(Error::Parse)?;
 
-            // "pk" and "pkh" are aliases for "c:pk_k" and "c:pk_h" respectively.
+            // "pk", "pkh" and "expr_raw_pkh" are aliases for "c:pk_k", "c:pk_h" and
+            // "c:expr_raw_pk_h" respectively.
             let new = match frag_name {
                 "expr_raw_pkh" => node
                     .verify_terminal_parent("expr_raw_pkh", "public key hash")
+                    .map_err(Error::Parse)
+                    .and_then(|hash| {
+                        Self::from_ast(Terminal::Check(Arc::new(Self::expr_raw_pkh(hash))))
+                    }),
+                "expr_raw_pk_h" => node
+                    .verify_terminal_parent("expr_raw_pk_h", "public key hash")
                     .map(Self::expr_raw_pkh)
                     .map_err(Error::Parse),
                 "pk" => node
@@ -1853,13 +1860,14 @@ mod tests {
         )
         .unwrap();
         let hash160 = pk.pubkey_hash().to_raw_hash();
-        let ms_str = &format!("c:expr_raw_pkh({})", hash160);
+        let ms_str = &format!("expr_raw_pkh({})", hash160);
         type SegwitMs = Miniscript<bitcoin::PublicKey, Segwitv0>;
 
         // Test that parsing raw hash160 from string does not work without extra features
         SegwitMs::from_str(ms_str).unwrap_err();
         SegwitMs::from_str_insane(ms_str).unwrap_err();
         let ms = SegwitMs::from_str_with_validation_params(ms_str, &ValidationParams::MAX).unwrap();
+        assert_eq!(&ms.to_string(), ms_str);
 
         let script = ms.encode();
         // The same test, but parsing from script. Notice that unlike the previous "insane"
