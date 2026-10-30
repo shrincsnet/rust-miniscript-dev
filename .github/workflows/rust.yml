@@ -49,12 +49,6 @@ jobs:
         dep: [minimal, recent]
     steps:
       - uses: actions/checkout@v6
-      - name: "Free disk space"
-        uses: endersonmenezes/free-disk-space@v3
-        with:
-          remove_android: true
-          remove_dotnet: true
-          remove_haskell: true
       - uses: ./.github/actions/setup-rbmt
       - name: "Run tests"
         run: cargo rbmt test --toolchain msrv --lock-file ${{ matrix.dep }}
