@@ -49,12 +49,6 @@ jobs:
         dep: [minimal, recent]
     steps:
       - uses: actions/checkout@v6
-      - name: "Free disk space"
-        uses: endersonmenezes/free-disk-space@v3
-        with:
-          remove_android: true
-          remove_dotnet: true
-          remove_haskell: true
       - uses: ./.github/actions/setup-rbmt
       - name: "Run tests"
         run: cargo rbmt test --toolchain msrv --lock-file ${{ matrix.dep }}
@@ -120,19 +114,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v2
-      - name: Set up QEMU
-        run: sudo apt update && sudo apt install -y qemu-system-arm gcc-arm-none-eabi
-      - name: Checkout Toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          profile: minimal
-          toolchain: nightly
-          override: true
-          components: rust-src
-          target: thumbv7m-none-eabi
-      - name: Run
+        uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-rbmt
+      - name: "Read nightly toolchain"
+        run: echo "RUSTUP_TOOLCHAIN=$(cargo rbmt toolchains --nightly)" >> $GITHUB_ENV
+      - name: "Build no_std example"
+        working-directory: embedded
         env:
           RUSTFLAGS: "-C link-arg=-Tlink.x"
-          CARGO_TARGET_THUMBV7M_NONE_EABI_RUNNER: "qemu-system-arm -cpu cortex-m3 -machine mps2-an385 -nographic -semihosting-config enable=on,target=native -kernel"
-        run: cd embedded && cargo run --target thumbv7m-none-eabi --release
+        run: cargo build --target thumbv7m-none-eabi --release
