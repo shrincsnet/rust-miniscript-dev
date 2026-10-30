@@ -11,6 +11,6 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - name: Run ShellCheck
-      uses: ludeeus/action-shellcheck@2.0.0
+      uses: https://github.com/ludeeus/action-shellcheck@2.0.0
       env:
         SHELLCHECK_OPTS: -x # allow outside sources
