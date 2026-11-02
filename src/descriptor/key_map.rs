@@ -11,6 +11,7 @@ use bitcoin::PrivateKey;
 #[cfg(doc)]
 use super::Descriptor;
 use super::{DescriptorKeyParseError, DescriptorPublicKey, DescriptorSecretKey};
+use crate::descriptor::Wildcard;
 use crate::prelude::{btree_map, BTreeMap};
 
 /// A structure mapping [`DescriptorPublicKey`] to [`DescriptorSecretKey`].
@@ -143,6 +144,13 @@ impl GetKey for DescriptorSecretKey {
                     },
                     None => return Ok(None),
                 };
+
+                match (descriptor_xkey.wildcard, full_path.as_ref().last()) {
+                    (Wildcard::None, _) => {}
+                    (Wildcard::Unhardened, Some(step)) if step.is_normal() => {}
+                    (Wildcard::Hardened, Some(step)) if step.is_hardened() => {}
+                    _ => return Err(GetKeyError::NotSupported),
+                }
 
                 Ok(Some(
                     descriptor_xkey
