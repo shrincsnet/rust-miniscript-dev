@@ -33,18 +33,20 @@ coins in a given Bitcoin transaction
 More information can be found in [the documentation](https://docs.rs/miniscript)
 or in [the `examples/` directory](https://github.com/rust-bitcoin/rust-miniscript/tree/master/examples)
 
-## Pay-to-Merkle-Root with SHRINCS and P-521 (experimental fork)
+## Pay-to-Merkle-Root with SHRINCS, P-521 and secp256k1 (experimental fork)
 
 This branch (`p2mr`, on top of the `shrincs` branch described below) adds the `mr()` descriptor:
 a Pay-to-Merkle-Root output ([BIP 360](https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki),
 witness version 2) as the prototype node of
 [shrincsnet/bitcoin-dev](https://github.com/shrincsnet/bitcoin-dev/blob/26-12-08-p2mr-shrincs-p521/doc/p2mr-pqc.md)
-enforces it on its test network. The output is the Merkle root of a script tree: no internal key,
-no key path, and no secp256k1.
+enforces it on its test network. The output is the Merkle root of a script tree: no internal key
+and no key path. secp256k1 appears only as a part of a hybrid key, never on its own.
 
 ```text
-mr({pk_mr(shrincs(8f2a...)),pk_mr(p521(0044...))})          SHRINCS, or P-521 while it holds
-mr({pk_mr(hybrid(8f2a...,0044...)),pk_mr(p521(0044...))})   SHRINCS and P-521 together, or P-521
+mr({pk_mr(shrincs(8f2a...)),pk_mr(p521(0044...))})                  SHRINCS, or P-521 while it holds
+mr({pk_mr(hybrid(8f2a...,0044...)),pk_mr(p521(0044...))})           SHRINCS and P-521 together, or P-521
+mr({pk_mr(hybrid(8f2a...,0044...,79be...)),pk_mr(p521(0044...,79be...))})
+                                                                    the same, each with secp256k1 too
 ```
 
 | Fragment | Script |
@@ -52,11 +54,19 @@ mr({pk_mr(hybrid(8f2a...,0044...)),pk_mr(p521(0044...))})   SHRINCS and P-521 to
 | `pk_mr(KEY)` | `<KEY> OP_CHECKSIG` |
 | `multi_mr(k,KEY_1,...,KEY_n)` | `<KEY_1> OP_CHECKSIG <KEY_2> OP_CHECKSIGADD ... <KEY_n> OP_CHECKSIGADD <k> OP_NUMEQUAL` |
 
-| Key | Leaf version | Bytes in script |
-|:--|:--|:--|
-| `shrincs(<96 hex>)` | PQC, `0xc2` | `0x01`, the 48-byte SHRINCS key |
-| `hybrid(<96 hex>,<132 hex>)` | PQC, `0xc2` | `0x03`, the SHRINCS key, the 66-byte P-521 key |
-| `p521(<132 hex>)` | ECC, `0xc4` | the 66-byte x-only P-521 key |
+| Key | Leaf version | Bytes in script | Signature in the witness |
+|:--|:--|:--|:--|
+| `shrincs(<96 hex>)` | PQC, `0xc2` | `0x01`, the 48-byte SHRINCS key (49 bytes) | SHRINCS, sighash type |
+| `hybrid(<96 hex>,<132 hex>)` | PQC, `0xc2` | `0x03`, the SHRINCS key, the 66-byte P-521 key (115 bytes) | P-521 (132), SHRINCS, sighash type |
+| `hybrid(<96 hex>,<132 hex>,<64 hex>)` | PQC, `0xc2` | `0x07`, the SHRINCS key, the P-521 key, the 32-byte x-only secp256k1 key (147 bytes) | secp256k1 (64), P-521 (132), SHRINCS, sighash type |
+| `p521(<132 hex>)` | ECC, `0xc4` | the 66-byte x-only P-521 key | P-521 (132), optional sighash type |
+| `p521(<132 hex>,<64 hex>)` | ECC, `0xc4` | the P-521 key, the x-only secp256k1 key (98 bytes) | secp256k1 (64), P-521 (132), optional sighash type |
+
+Public keys put their strongest part first, signatures their weakest part first. Each part of a
+hybrid signature signs the sighash followed by the signature bytes before it. The `key_version` of
+the signature message is the type byte for a PQC key, 0 for a 66-byte P-521 key and `0x06` for a
+98-byte P-521 and secp256k1 key (`MrKey::key_version`). The secp256k1 part is checked to be a
+valid x-only key when it is parsed.
 
 What to know when using it:
 

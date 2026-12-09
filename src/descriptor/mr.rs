@@ -1,20 +1,38 @@
 // SPDX-License-Identifier: CC0-1.0
 
-//! Pay-to-Merkle-Root (P2MR) descriptors with SHRINCS and P-521 keys.
+//! Pay-to-Merkle-Root (P2MR) descriptors with SHRINCS, P-521 and secp256k1 keys.
 //!
 //! A P2MR output ([BIP 360]) is a witness program of version 2 whose 32 bytes are the Merkle root
 //! of a script tree. It has no internal key and no key path. This module implements the output
 //! type as the prototype node of <https://github.com/shrincsnet/bitcoin-dev> (branch
-//! `26-12-08-p2mr-shrincs-p521`, `doc/p2mr-pqc.md`) defines it, after the design of "Design for a
-//! Bitcoin cryptography upgrade" (Delving Bitcoin, December 2026). There is no secp256k1 in it.
+//! `26-12-08-p2mr-shrincs-p521`, `doc/p2mr-pqc.md`) defines it, after the design of "Design
+//! for a Bitcoin cryptography upgrade" (Delving Bitcoin, December 2026). secp256k1 appears only as
+//! a part of a hybrid key, never on its own.
 //!
 //! A leaf has one of two leaf versions:
 //!
 //! * the **PQC leaf version `0xc2`**, whose public keys start with a type byte: `0x01` for a
-//!   48-byte [SHRINCS] key, `0x03` for a hybrid of a SHRINCS key and a 66-byte P-521 key, which
-//!   takes a signature of each;
-//! * the **ECC leaf version `0xc4`**, whose public keys are 66-byte x-only P-521 keys, signed for
-//!   with a BIP 340 style Schnorr signature.
+//!   48-byte [SHRINCS] key, `0x03` for a hybrid of a SHRINCS key and a 66-byte P-521 key, and
+//!   `0x07` for a hybrid of a SHRINCS key, a P-521 key and a 32-byte x-only secp256k1 key. A
+//!   hybrid key takes a signature of each of its parts;
+//! * the **ECC leaf version `0xc4`**, whose public keys are told apart by their size: a 66-byte
+//!   x-only P-521 key, signed for with a BIP 340 style Schnorr signature, or a 98-byte hybrid of a
+//!   P-521 key and an x-only secp256k1 key, which takes a signature of each.
+//!
+//! Public keys put their strongest part first, signatures their weakest part first:
+//!
+//! | Key | Leaf version | Public key in script | Signature |
+//! |:--|:--|:--|:--|
+//! | `shrincs(S)` | PQC | `01 S` (49 bytes) | `shrincs ht` |
+//! | `hybrid(S,P)` | PQC | `03 S P` (115 bytes) | `p521(132) shrincs ht` |
+//! | `hybrid(S,P,X)` | PQC | `07 S P X` (147 bytes) | `secp(64) p521(132) shrincs ht` |
+//! | `p521(P)` | ECC | `P` (66 bytes) | `p521(132) [ht]` |
+//! | `p521(P,X)` | ECC | `P X` (98 bytes) | `secp(64) p521(132) [ht]` |
+//!
+//! Each part of a hybrid signature signs the sighash followed by every signature byte before it:
+//! the secp256k1 part signs the sighash, the P-521 part `sighash || secp_sig` (or the sighash
+//! alone when there is no secp256k1 part), the SHRINCS part `sighash || [secp_sig ||] p521_sig`.
+//! The `key_version` of the signature message is given by [`MrKey::key_version`].
 //!
 //! Neither is a miniscript context, so a leaf is one of two fixed templates, a [`MrLeaf`]:
 //!
@@ -22,9 +40,11 @@
 //! * `multi_mr(k,KEY_1,...,KEY_n)`:
 //!   `<KEY_1> OP_CHECKSIG <KEY_2> OP_CHECKSIGADD ... <KEY_n> OP_CHECKSIGADD <k> OP_NUMEQUAL`,
 //!
-//! where each `KEY` is `shrincs(HEX)`, `hybrid(SHRINCS_HEX,P521_HEX)` or `p521(HEX)`. The keys of
-//! a leaf decide its leaf version: `shrincs` and `hybrid` keys make a PQC leaf, `p521` keys an
-//! ECC leaf, and the two kinds cannot be mixed in one leaf.
+//! where each `KEY` is `shrincs(HEX)`, `hybrid(SHRINCS_HEX,P521_HEX)`,
+//! `hybrid(SHRINCS_HEX,P521_HEX,SECP256K1_XONLY_HEX)`, `p521(HEX)` or
+//! `p521(P521_HEX,SECP256K1_XONLY_HEX)`. The keys of a leaf decide its leaf version: `shrincs` and
+//! `hybrid` keys make a PQC leaf, `p521` keys an ECC leaf, and the two kinds cannot be mixed in one
+//! leaf.
 //!
 //! The descriptor is `mr(TREE)`, where `TREE` is a leaf or `{TREE,TREE}`:
 //!
@@ -42,6 +62,7 @@
 //!   [`Satisfier::lookup_mr_sig`]; for a PSBT they are read from proprietary input fields, see
 //!   [`PSBT_P2MR_PREFIX`].
 //! * A signature of the PQC leaf version always ends in a sighash type byte, which is not `0x00`.
+//! * The secp256k1 part of a key is checked to be a valid x-only key when it is parsed.
 //!
 //! # Experimental
 //!
@@ -59,6 +80,7 @@ use core::str::FromStr;
 use bitcoin::hashes::Hash as _;
 use bitcoin::opcodes::all::{OP_CHECKSIG, OP_CHECKSIGADD, OP_NUMEQUAL};
 use bitcoin::script::{self, Instruction, PushBytesBuf};
+use bitcoin::secp256k1::XOnlyPublicKey;
 use bitcoin::taproot::{LeafVersion, TapLeafHash, TapNodeHash};
 use bitcoin::{Address, Network, Script, ScriptBuf, Weight, WitnessProgram, WitnessVersion};
 use sync::Arc;
@@ -82,6 +104,19 @@ pub const P2MR_LEAF_ECC: u8 = 0xc4;
 pub const P2MR_KEY_TYPE_SHRINCS: u8 = 0x01;
 /// The type byte of a hybrid SHRINCS and P-521 public key in the PQC leaf version.
 pub const P2MR_KEY_TYPE_HYBRID: u8 = 0x03;
+/// The type byte of a hybrid SHRINCS, P-521 and secp256k1 public key in the PQC leaf version.
+pub const P2MR_KEY_TYPE_HYBRID_SECP256K1: u8 = 0x07;
+/// The `key_version` of the signature message for a P-521 key in the ECC leaf version.
+pub const P2MR_ECC_KEY_VERSION_P521: u8 = 0x00;
+/// The `key_version` of the signature message for a hybrid P-521 and secp256k1 key in the ECC
+/// leaf version.
+pub const P2MR_ECC_KEY_VERSION_P521_SECP256K1: u8 = 0x06;
+/// The byte size of an x-only secp256k1 public key.
+pub const SECP256K1_PUBLIC_KEY_SIZE: usize = 32;
+/// The byte size of a BIP 340 Schnorr signature over secp256k1, without a sighash type byte.
+pub const SECP256K1_SIGNATURE_SIZE: usize = 64;
+/// The byte size of a hybrid P-521 and secp256k1 public key of the ECC leaf version.
+pub const P521_SECP256K1_PUBLIC_KEY_SIZE: usize = P521_PUBLIC_KEY_SIZE + SECP256K1_PUBLIC_KEY_SIZE;
 /// The byte size of an x-only P-521 public key.
 pub const P521_PUBLIC_KEY_SIZE: usize = 66;
 /// The byte size of a P-521 Schnorr signature, without a sighash type byte.
@@ -177,7 +212,7 @@ impl FromStr for P521Pk {
 pub enum MrLeafVersion {
     /// The PQC leaf version, `0xc2`: SHRINCS and hybrid keys.
     Pqc,
-    /// The ECC leaf version, `0xc4`: P-521 keys.
+    /// The ECC leaf version, `0xc4`: P-521 keys and hybrid P-521 and secp256k1 keys.
     Ecc,
 }
 
@@ -209,6 +244,10 @@ impl MrLeafVersion {
 }
 
 /// A public key in a P2MR leaf.
+///
+/// A new kind of key may be added in a future version: match with a wildcard arm, or use the
+/// accessors ([`MrKey::shrincs`], [`MrKey::p521`], [`MrKey::secp256k1`], [`MrKey::key_type`],
+/// [`MrKey::key_version`]).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MrKey {
     /// A SHRINCS key, of the PQC leaf version: `0x01 || key` in script.
@@ -216,51 +255,94 @@ pub enum MrKey {
     /// A SHRINCS key and a P-521 key which both sign, of the PQC leaf version:
     /// `0x03 || SHRINCS key || P-521 key` in script.
     Hybrid(ShrincsPk, P521Pk),
+    /// A SHRINCS key, a P-521 key and an x-only secp256k1 key which all sign, of the PQC leaf
+    /// version: `0x07 || SHRINCS key || P-521 key || secp256k1 key` in script, 147 bytes.
+    HybridSecp256k1(ShrincsPk, P521Pk, XOnlyPublicKey),
     /// A P-521 key, of the ECC leaf version: the 66 bytes of the key in script.
     P521(P521Pk),
+    /// A P-521 key and an x-only secp256k1 key which both sign, of the ECC leaf version:
+    /// `P-521 key || secp256k1 key` in script, 98 bytes.
+    P521Secp256k1(P521Pk, XOnlyPublicKey),
 }
 
 impl MrKey {
     /// The leaf version this key belongs to.
     pub fn leaf_version(&self) -> MrLeafVersion {
         match self {
-            MrKey::Shrincs(..) | MrKey::Hybrid(..) => MrLeafVersion::Pqc,
-            MrKey::P521(..) => MrLeafVersion::Ecc,
+            MrKey::Shrincs(..) | MrKey::Hybrid(..) | MrKey::HybridSecp256k1(..) => {
+                MrLeafVersion::Pqc
+            }
+            MrKey::P521(..) | MrKey::P521Secp256k1(..) => MrLeafVersion::Ecc,
         }
     }
 
-    /// The `key_version` of the signature message for this key: the key type in the PQC leaf
-    /// version, zero in the ECC leaf version.
+    /// The type byte which starts the key in script, for a key of the PQC leaf version
+    /// ([`P2MR_KEY_TYPE_SHRINCS`], [`P2MR_KEY_TYPE_HYBRID`] or
+    /// [`P2MR_KEY_TYPE_HYBRID_SECP256K1`]). `None` for a key of the ECC leaf version, which has no
+    /// type byte.
+    pub fn key_type(&self) -> Option<u8> {
+        match self {
+            MrKey::Shrincs(..) => Some(P2MR_KEY_TYPE_SHRINCS),
+            MrKey::Hybrid(..) => Some(P2MR_KEY_TYPE_HYBRID),
+            MrKey::HybridSecp256k1(..) => Some(P2MR_KEY_TYPE_HYBRID_SECP256K1),
+            MrKey::P521(..) | MrKey::P521Secp256k1(..) => None,
+        }
+    }
+
+    /// The `key_version` of the signature message (the BIP 342 message extension) for this key:
+    /// the key type byte in the PQC leaf version, [`P2MR_ECC_KEY_VERSION_P521`] (zero) for a
+    /// P-521 key and [`P2MR_ECC_KEY_VERSION_P521_SECP256K1`] (`0x06`) for a hybrid P-521 and
+    /// secp256k1 key in the ECC leaf version.
     pub fn key_version(&self) -> u8 {
         match self {
             MrKey::Shrincs(..) => P2MR_KEY_TYPE_SHRINCS,
             MrKey::Hybrid(..) => P2MR_KEY_TYPE_HYBRID,
-            MrKey::P521(..) => 0,
+            MrKey::HybridSecp256k1(..) => P2MR_KEY_TYPE_HYBRID_SECP256K1,
+            MrKey::P521(..) => P2MR_ECC_KEY_VERSION_P521,
+            MrKey::P521Secp256k1(..) => P2MR_ECC_KEY_VERSION_P521_SECP256K1,
         }
     }
 
     /// The SHRINCS key, if the key has one.
     pub fn shrincs(&self) -> Option<&ShrincsPk> {
         match self {
-            MrKey::Shrincs(pk) | MrKey::Hybrid(pk, _) => Some(pk),
-            MrKey::P521(..) => None,
+            MrKey::Shrincs(pk) | MrKey::Hybrid(pk, _) | MrKey::HybridSecp256k1(pk, _, _) => {
+                Some(pk)
+            }
+            MrKey::P521(..) | MrKey::P521Secp256k1(..) => None,
         }
     }
 
     /// The P-521 key, if the key has one.
     pub fn p521(&self) -> Option<&P521Pk> {
         match self {
-            MrKey::Hybrid(_, pk) | MrKey::P521(pk) => Some(pk),
+            MrKey::Hybrid(_, pk)
+            | MrKey::HybridSecp256k1(_, pk, _)
+            | MrKey::P521(pk)
+            | MrKey::P521Secp256k1(pk, _) => Some(pk),
             MrKey::Shrincs(..) => None,
+        }
+    }
+
+    /// The x-only secp256k1 key, if the key has one.
+    pub fn secp256k1(&self) -> Option<&XOnlyPublicKey> {
+        match self {
+            MrKey::HybridSecp256k1(_, _, pk) | MrKey::P521Secp256k1(_, pk) => Some(pk),
+            MrKey::Shrincs(..) | MrKey::Hybrid(..) | MrKey::P521(..) => None,
         }
     }
 
     /// The size of the key as pushed in script, excluding the push opcode.
     pub fn encoded_len(&self) -> usize {
+        use super::mux::SHRINCS_PUBLIC_KEY_SIZE;
         match self {
-            MrKey::Shrincs(..) => 1 + super::mux::SHRINCS_PUBLIC_KEY_SIZE,
-            MrKey::Hybrid(..) => 1 + super::mux::SHRINCS_PUBLIC_KEY_SIZE + P521_PUBLIC_KEY_SIZE,
+            MrKey::Shrincs(..) => 1 + SHRINCS_PUBLIC_KEY_SIZE,
+            MrKey::Hybrid(..) => 1 + SHRINCS_PUBLIC_KEY_SIZE + P521_PUBLIC_KEY_SIZE,
+            MrKey::HybridSecp256k1(..) => {
+                1 + SHRINCS_PUBLIC_KEY_SIZE + P521_PUBLIC_KEY_SIZE + SECP256K1_PUBLIC_KEY_SIZE
+            }
             MrKey::P521(..) => P521_PUBLIC_KEY_SIZE,
+            MrKey::P521Secp256k1(..) => P521_SECP256K1_PUBLIC_KEY_SIZE,
         }
     }
 
@@ -277,28 +359,63 @@ impl MrKey {
                 out.extend_from_slice(shrincs.as_bytes());
                 out.extend_from_slice(p521.as_bytes());
             }
+            MrKey::HybridSecp256k1(shrincs, p521, secp) => {
+                out.push(P2MR_KEY_TYPE_HYBRID_SECP256K1);
+                out.extend_from_slice(shrincs.as_bytes());
+                out.extend_from_slice(p521.as_bytes());
+                out.extend_from_slice(&secp.serialize());
+            }
             MrKey::P521(pk) => out.extend_from_slice(pk.as_bytes()),
+            MrKey::P521Secp256k1(p521, secp) => {
+                out.extend_from_slice(p521.as_bytes());
+                out.extend_from_slice(&secp.serialize());
+            }
         }
         out
     }
 
     /// Parses a key as pushed in a script of the leaf version `version`. Returns `None` for
-    /// unknown key types and for keys of the wrong size.
+    /// unknown key types, for keys of the wrong size and for keys whose secp256k1 part is not a
+    /// valid x-only key.
     pub fn from_bytes(bytes: &[u8], version: MrLeafVersion) -> Option<Self> {
+        use super::mux::SHRINCS_PUBLIC_KEY_SIZE;
         match version {
-            MrLeafVersion::Ecc => P521Pk::from_slice(bytes).map(MrKey::P521),
+            MrLeafVersion::Ecc => match bytes.len() {
+                P521_PUBLIC_KEY_SIZE => P521Pk::from_slice(bytes).map(MrKey::P521),
+                P521_SECP256K1_PUBLIC_KEY_SIZE => {
+                    let (p521, secp) = bytes.split_at(P521_PUBLIC_KEY_SIZE);
+                    Some(MrKey::P521Secp256k1(
+                        P521Pk::from_slice(p521)?,
+                        XOnlyPublicKey::from_slice(secp).ok()?,
+                    ))
+                }
+                _ => None,
+            },
             MrLeafVersion::Pqc => {
                 let (ty, data) = bytes.split_first()?;
                 match *ty {
                     P2MR_KEY_TYPE_SHRINCS => ShrincsPk::from_slice(data).map(MrKey::Shrincs),
                     P2MR_KEY_TYPE_HYBRID
-                        if data.len()
-                            == super::mux::SHRINCS_PUBLIC_KEY_SIZE + P521_PUBLIC_KEY_SIZE =>
+                        if data.len() == SHRINCS_PUBLIC_KEY_SIZE + P521_PUBLIC_KEY_SIZE =>
                     {
-                        let (shrincs, p521) = data.split_at(super::mux::SHRINCS_PUBLIC_KEY_SIZE);
+                        let (shrincs, p521) = data.split_at(SHRINCS_PUBLIC_KEY_SIZE);
                         Some(MrKey::Hybrid(
                             ShrincsPk::from_slice(shrincs)?,
                             P521Pk::from_slice(p521)?,
+                        ))
+                    }
+                    P2MR_KEY_TYPE_HYBRID_SECP256K1
+                        if data.len()
+                            == SHRINCS_PUBLIC_KEY_SIZE
+                                + P521_PUBLIC_KEY_SIZE
+                                + SECP256K1_PUBLIC_KEY_SIZE =>
+                    {
+                        let (shrincs, rest) = data.split_at(SHRINCS_PUBLIC_KEY_SIZE);
+                        let (p521, secp) = rest.split_at(P521_PUBLIC_KEY_SIZE);
+                        Some(MrKey::HybridSecp256k1(
+                            ShrincsPk::from_slice(shrincs)?,
+                            P521Pk::from_slice(p521)?,
+                            XOnlyPublicKey::from_slice(secp).ok()?,
                         ))
                     }
                     _ => None,
@@ -310,11 +427,17 @@ impl MrKey {
     /// The maximum size of a signature by this key as it goes in the witness, without its length
     /// prefix, assuming SHRINCS signatures are at most `shrincs_sig_size` bytes **without** their
     /// sighash type byte.
+    ///
+    /// A signature of the ECC leaf version is counted with its optional sighash type byte.
     pub fn max_sig_size(&self, shrincs_sig_size: usize) -> usize {
         match self {
             MrKey::Shrincs(..) => shrincs_sig_size + 1,
             MrKey::Hybrid(..) => P521_SIGNATURE_SIZE + shrincs_sig_size + 1,
+            MrKey::HybridSecp256k1(..) => {
+                SECP256K1_SIGNATURE_SIZE + P521_SIGNATURE_SIZE + shrincs_sig_size + 1
+            }
             MrKey::P521(..) => P521_SIGNATURE_SIZE + 1,
+            MrKey::P521Secp256k1(..) => SECP256K1_SIGNATURE_SIZE + P521_SIGNATURE_SIZE + 1,
         }
     }
 
@@ -338,10 +461,20 @@ impl MrKey {
                 expression::terminal(&tree.args[0], ShrincsPk::from_str)?,
                 expression::terminal(&tree.args[1], P521Pk::from_str)?,
             )),
+            ("hybrid", 3) => Ok(MrKey::HybridSecp256k1(
+                expression::terminal(&tree.args[0], ShrincsPk::from_str)?,
+                expression::terminal(&tree.args[1], P521Pk::from_str)?,
+                expression::terminal(&tree.args[2], parse_secp256k1)?,
+            )),
             ("p521", 1) => expression::terminal(&tree.args[0], P521Pk::from_str).map(MrKey::P521),
+            ("p521", 2) => Ok(MrKey::P521Secp256k1(
+                expression::terminal(&tree.args[0], P521Pk::from_str)?,
+                expression::terminal(&tree.args[1], parse_secp256k1)?,
+            )),
             _ => Err(Error::Unexpected(format!(
                 "{}[#{} args] while parsing a P2MR key: expected shrincs(KEY), \
-                 hybrid(SHRINCS_KEY,P521_KEY) or p521(KEY)",
+                 hybrid(SHRINCS_KEY,P521_KEY), hybrid(SHRINCS_KEY,P521_KEY,SECP256K1_KEY), \
+                 p521(KEY) or p521(P521_KEY,SECP256K1_KEY)",
                 tree.name,
                 tree.args.len()
             ))),
@@ -349,12 +482,23 @@ impl MrKey {
     }
 }
 
+// Parses 64 hex characters of an x-only secp256k1 key, which must be a valid point.
+fn parse_secp256k1(s: &str) -> Result<XOnlyPublicKey, Error> {
+    parse_hex::<SECP256K1_PUBLIC_KEY_SIZE>(s)
+        .and_then(|bytes| XOnlyPublicKey::from_slice(&bytes).ok())
+        .ok_or_else(|| Error::Unexpected(format!("invalid x-only secp256k1 public key `{}`", s)))
+}
+
 impl fmt::Display for MrKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             MrKey::Shrincs(pk) => write!(f, "shrincs({})", pk),
             MrKey::Hybrid(shrincs, p521) => write!(f, "hybrid({},{})", shrincs, p521),
+            MrKey::HybridSecp256k1(shrincs, p521, secp) => {
+                write!(f, "hybrid({},{},{})", shrincs, p521, secp)
+            }
             MrKey::P521(pk) => write!(f, "p521({})", pk),
+            MrKey::P521Secp256k1(p521, secp) => write!(f, "p521({},{})", p521, secp),
         }
     }
 }
@@ -978,7 +1122,9 @@ impl<Pk: MiniscriptKey> Liftable<Pk> for Mr<Pk> {
         fn lift_tree<Pk: MiniscriptKey>(tree: &MrTree) -> Result<Policy<Pk>, Error> {
             match tree {
                 MrTree::Leaf(leaf) => {
-                    let keys = vec![Arc::new(Policy::Trivial); leaf.keys().len()];
+                    let keys = (0..leaf.keys().len())
+                        .map(|_| Arc::new(Policy::Trivial))
+                        .collect();
                     Threshold::new(leaf.k(), keys)
                         .map(Policy::Thresh)
                         .map_err(|e| Error::Unexpected(e.to_string()))
@@ -1007,6 +1153,13 @@ mod tests {
 
     fn shrincs(tag: u8) -> String { format!("{:02x}", tag).repeat(48) }
     fn p521(tag: u8) -> String { format!("00{}", format!("{:02x}", tag).repeat(65)) }
+
+    // The x coordinates of G, 2G and 3G: valid x-only secp256k1 keys.
+    const SECP_1: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    const SECP_2: &str = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+    const SECP_3: &str = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
+    // Not an x-only key: x is not below the field size.
+    const SECP_INVALID: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
     struct Sigs(Vec<(MrKey, Vec<u8>)>);
 
@@ -1255,6 +1408,371 @@ mod tests {
             witness,
             [
                 vec![7; 132],
+                leaves[1].script.to_bytes(),
+                leaves[1].control_block.clone()
+            ]
+        );
+    }
+
+    #[test]
+    fn secp256k1_hybrid_keys() {
+        use super::super::mux::SHRINCS_PUBLIC_KEY_SIZE;
+
+        let secp1 = XOnlyPublicKey::from_str(SECP_1).unwrap();
+
+        // PQC type 0x07: 07 || SHRINCS || P-521 || secp256k1, 147 bytes.
+        let s = format!("pk_mr(hybrid({},{},{}))", shrincs(1), p521(2), SECP_1);
+        let leaf = MrLeaf::from_str(&s).unwrap();
+        assert_eq!(leaf.to_string(), s);
+        assert_eq!(leaf.leaf_version(), MrLeafVersion::Pqc);
+        let key = leaf.keys()[0];
+        assert!(matches!(key, MrKey::HybridSecp256k1(..)));
+        assert_eq!(key.encoded_len(), 147);
+        assert_eq!(key.key_type(), Some(P2MR_KEY_TYPE_HYBRID_SECP256K1));
+        assert_eq!(key.key_version(), 0x07);
+        assert_eq!(key.shrincs().unwrap().to_string(), shrincs(1));
+        assert_eq!(key.p521().unwrap().to_string(), p521(2));
+        assert_eq!(key.secp256k1(), Some(&secp1));
+        let bytes = key.to_bytes();
+        assert_eq!(bytes.len(), 147);
+        assert_eq!(bytes[0], 0x07);
+        assert_eq!(bytes[1..49], [1; SHRINCS_PUBLIC_KEY_SIZE]);
+        assert_eq!(bytes[49..115], key.p521().unwrap().as_bytes()[..]);
+        assert_eq!(bytes[115..], secp1.serialize());
+        let script = leaf.encode();
+        // OP_PUSHDATA1 147 <key> OP_CHECKSIG
+        assert_eq!(script.len(), 2 + 147 + 1);
+        assert_eq!(script.as_bytes()[..3], [0x4c, 147, 0x07]);
+        assert_eq!(script.len(), leaf.script_size());
+        assert_eq!(MrLeaf::parse_script(&script, MrLeafVersion::Pqc), Some(leaf));
+        assert_eq!(MrLeaf::parse_script(&script, MrLeafVersion::Ecc), None);
+        assert_eq!(key.max_sig_size(5777), 64 + 132 + 5777 + 1);
+        assert!(key.max_sig_size(SHRINCS_MAX_SIGNATURE_SIZE) <= P2MR_PQC_MAX_STACK_ELEMENT_SIZE);
+
+        // ECC 98-byte key: P-521 || secp256k1.
+        let s = format!("pk_mr(p521({},{}))", p521(3), SECP_1);
+        let leaf = MrLeaf::from_str(&s).unwrap();
+        assert_eq!(leaf.to_string(), s);
+        assert_eq!(leaf.leaf_version(), MrLeafVersion::Ecc);
+        let key = leaf.keys()[0];
+        assert!(matches!(key, MrKey::P521Secp256k1(..)));
+        assert_eq!(key.encoded_len(), P521_SECP256K1_PUBLIC_KEY_SIZE);
+        assert_eq!(key.key_type(), None);
+        assert_eq!(key.key_version(), P2MR_ECC_KEY_VERSION_P521_SECP256K1);
+        assert_eq!(key.key_version(), 0x06);
+        assert_eq!(key.shrincs(), None);
+        assert_eq!(key.p521().unwrap().to_string(), p521(3));
+        assert_eq!(key.secp256k1(), Some(&secp1));
+        let bytes = key.to_bytes();
+        assert_eq!(bytes.len(), 98);
+        assert_eq!(bytes[..66], key.p521().unwrap().as_bytes()[..]);
+        assert_eq!(bytes[66..], secp1.serialize());
+        let script = leaf.encode();
+        assert_eq!(script.len(), 2 + 98 + 1);
+        assert_eq!(script.as_bytes()[..2], [0x4c, 98]);
+        assert_eq!(script.len(), leaf.script_size());
+        assert_eq!(MrLeaf::parse_script(&script, MrLeafVersion::Ecc), Some(leaf));
+        assert_eq!(MrLeaf::parse_script(&script, MrLeafVersion::Pqc), None);
+        assert_eq!(key.max_sig_size(5777), 197);
+
+        // The keys without secp256k1 are unchanged.
+        let key =
+            MrKey::from_tree(&expression::Tree::from_str(&format!("p521({})", p521(3))).unwrap())
+                .unwrap();
+        assert_eq!(key.key_version(), P2MR_ECC_KEY_VERSION_P521);
+        assert_eq!(key.key_type(), None);
+        assert_eq!(key.secp256k1(), None);
+        let key = MrKey::from_tree(
+            &expression::Tree::from_str(&format!("hybrid({},{})", shrincs(1), p521(3))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(key.key_type(), Some(P2MR_KEY_TYPE_HYBRID));
+        assert_eq!(key.key_version(), P2MR_KEY_TYPE_HYBRID);
+        assert_eq!(key.secp256k1(), None);
+
+        // multi_mr over every PQC key type, and over both ECC key types.
+        let s = format!(
+            "multi_mr(2,shrincs({}),hybrid({},{}),hybrid({},{},{}),hybrid({},{},{}))",
+            shrincs(4),
+            shrincs(5),
+            p521(6),
+            shrincs(7),
+            p521(8),
+            SECP_1,
+            shrincs(7),
+            p521(8),
+            SECP_2
+        );
+        let leaf = MrLeaf::from_str(&s).unwrap();
+        assert_eq!(leaf.to_string(), s);
+        let script = leaf.encode();
+        assert_eq!(script.len(), leaf.script_size());
+        assert_eq!(MrLeaf::parse_script(&script, MrLeafVersion::Pqc), Some(leaf.clone()));
+        // The two largest signatures: two 0x07 keys.
+        assert_eq!(leaf.max_satisfaction_size(5777), 2 * (3 + 5974) + 2);
+
+        let s = format!(
+            "multi_mr(1,p521({}),p521({},{}),p521({},{}))",
+            p521(1),
+            p521(2),
+            SECP_2,
+            p521(3),
+            SECP_3
+        );
+        let leaf = MrLeaf::from_str(&s).unwrap();
+        assert_eq!(leaf.to_string(), s);
+        assert_eq!(leaf.leaf_version(), MrLeafVersion::Ecc);
+        let script = leaf.encode();
+        assert_eq!(script.len(), leaf.script_size());
+        assert_eq!(MrLeaf::parse_script(&script, MrLeafVersion::Ecc), Some(leaf.clone()));
+        assert_eq!(leaf.max_satisfaction_size(5777), (1 + 197) + 2);
+        // The same P-521 key with and without a secp256k1 key is two distinct keys.
+        MrLeaf::from_str(&format!("multi_mr(1,p521({0}),p521({0},{1}))", p521(1), SECP_1)).unwrap();
+    }
+
+    #[test]
+    fn secp256k1_hybrid_invalid() {
+        use super::super::mux::SHRINCS_PUBLIC_KEY_SIZE;
+
+        assert!(XOnlyPublicKey::from_str(SECP_INVALID).is_err());
+        // Wrong number of arguments.
+        MrLeaf::from_str(&format!(
+            "pk_mr(hybrid({},{},{},{}))",
+            shrincs(1),
+            p521(2),
+            SECP_1,
+            SECP_2
+        ))
+        .unwrap_err();
+        MrLeaf::from_str(&format!("pk_mr(p521({},{},{}))", p521(2), SECP_1, SECP_2)).unwrap_err();
+        MrLeaf::from_str(&format!("pk_mr(shrincs({},{}))", shrincs(1), SECP_1)).unwrap_err();
+        // Bad secp256k1 hex: too short, too long, not hex, not a valid x-only key.
+        for bad in [
+            &SECP_1[..62],
+            &format!("{}00", SECP_1)[..],
+            &"zz".repeat(32)[..],
+            SECP_INVALID,
+        ] {
+            MrLeaf::from_str(&format!("pk_mr(hybrid({},{},{}))", shrincs(1), p521(2), bad))
+                .unwrap_err();
+            MrLeaf::from_str(&format!("pk_mr(p521({},{}))", p521(2), bad)).unwrap_err();
+        }
+        // Bad P-521 or SHRINCS hex next to a valid secp256k1 key.
+        MrLeaf::from_str(&format!("pk_mr(p521({},{}))", "ab".repeat(65), SECP_1)).unwrap_err();
+        MrLeaf::from_str(&format!("pk_mr(hybrid({},{},{}))", "ab".repeat(47), p521(2), SECP_1))
+            .unwrap_err();
+        // The two leaf versions do not mix.
+        MrLeaf::from_str(&format!(
+            "multi_mr(1,hybrid({},{},{}),p521({},{}))",
+            shrincs(1),
+            p521(2),
+            SECP_1,
+            p521(3),
+            SECP_2
+        ))
+        .unwrap_err();
+        MrLeaf::from_str(&format!(
+            "multi_mr(1,shrincs({}),p521({},{}))",
+            shrincs(1),
+            p521(3),
+            SECP_2
+        ))
+        .unwrap_err();
+        MrLeaf::from_str(&format!(
+            "multi_mr(1,hybrid({},{},{}),p521({}))",
+            shrincs(1),
+            p521(2),
+            SECP_1,
+            p521(3)
+        ))
+        .unwrap_err();
+        MrLeaf::from_str(&format!("multi_mr(1,p521({0},{1}),p521({0},{1}))", p521(1), SECP_1))
+            .unwrap_err();
+
+        // Script bytes.
+        let secp = XOnlyPublicKey::from_str(SECP_1).unwrap().serialize();
+        let mut pqc = vec![P2MR_KEY_TYPE_HYBRID_SECP256K1];
+        pqc.extend_from_slice(&[1; SHRINCS_PUBLIC_KEY_SIZE]);
+        pqc.extend_from_slice(&[0; P521_PUBLIC_KEY_SIZE]);
+        pqc.extend_from_slice(&secp);
+        assert!(MrKey::from_bytes(&pqc, MrLeafVersion::Pqc).is_some());
+        assert!(MrKey::from_bytes(&pqc[..146], MrLeafVersion::Pqc).is_none());
+        assert!(MrKey::from_bytes(&[&pqc[..], &[0]].concat(), MrLeafVersion::Pqc).is_none());
+        // A 0x03 type byte on a 147-byte key, and a 0x07 one on a 115-byte key, are malformed.
+        let mut wrong = pqc.clone();
+        wrong[0] = P2MR_KEY_TYPE_HYBRID;
+        assert!(MrKey::from_bytes(&wrong, MrLeafVersion::Pqc).is_none());
+        assert!(MrKey::from_bytes(&pqc[..115], MrLeafVersion::Pqc).is_none());
+        // Unknown types.
+        for ty in [0x02, 0x04, 0x05, 0x06] {
+            wrong[0] = ty;
+            assert!(MrKey::from_bytes(&wrong, MrLeafVersion::Pqc).is_none());
+        }
+        let mut bad = pqc.clone();
+        bad[115..].copy_from_slice(&[0xff; 32]);
+        assert!(MrKey::from_bytes(&bad, MrLeafVersion::Pqc).is_none());
+
+        let ecc = &pqc[49..];
+        assert_eq!(ecc.len(), 98);
+        assert!(matches!(
+            MrKey::from_bytes(ecc, MrLeafVersion::Ecc),
+            Some(MrKey::P521Secp256k1(..))
+        ));
+        assert!(MrKey::from_bytes(ecc, MrLeafVersion::Pqc).is_none());
+        assert!(MrKey::from_bytes(&ecc[..97], MrLeafVersion::Ecc).is_none());
+        assert!(MrKey::from_bytes(&[ecc, &[0]].concat(), MrLeafVersion::Ecc).is_none());
+        assert!(MrKey::from_bytes(&bad[49..], MrLeafVersion::Ecc).is_none());
+        assert!(MrKey::from_bytes(&pqc, MrLeafVersion::Ecc).is_none());
+    }
+
+    #[test]
+    fn secp256k1_hybrid_descriptor_and_weights() {
+        let s = format!(
+            "mr({{pk_mr(hybrid({},{},{})),{{pk_mr(p521({},{})),multi_mr(1,p521({}),p521({},{}))}}}})",
+            shrincs(1),
+            p521(2),
+            SECP_1,
+            p521(3),
+            SECP_2,
+            p521(4),
+            p521(5),
+            SECP_3
+        );
+        let desc = Descriptor::<DescriptorPublicKey>::from_str(&s).unwrap();
+        assert_eq!(format!("{:#}", desc), s);
+        assert_eq!(Descriptor::<DescriptorPublicKey>::from_str(&desc.to_string()).unwrap(), desc);
+        desc.sanity_check().unwrap();
+        let mr = match &desc {
+            Descriptor::Mr(mr) => mr,
+            _ => unreachable!(),
+        };
+        let leaves = mr.leaves();
+        assert_eq!(leaves.len(), 3);
+        assert_eq!(leaves[0].control_block[0], 0xc3);
+        assert_eq!(leaves[1].control_block[0], 0xc5);
+        assert_eq!(leaves[2].control_block[0], 0xc5);
+        // Every leaf script parses back to its leaf, and its control block proves it.
+        let spk = mr.script_pubkey();
+        for info in &leaves {
+            let version = info.leaf.leaf_version();
+            assert_eq!(MrLeaf::parse_script(&info.script, version).as_ref(), Some(info.leaf));
+            assert_eq!(
+                verify_p2mr_commitment(&spk, &info.script, &info.control_block),
+                Some((version, info.leaf_hash))
+            );
+        }
+        let keys: Vec<MrKey> = mr.iter_keys().collect();
+        assert_eq!(keys.len(), 4);
+        assert_eq!(keys.iter().filter(|k| k.secp256k1().is_some()).count(), 3);
+
+        // Weights: elements count, signature, script, control block.
+        let max = desc.max_weight_to_satisfy().unwrap().to_wu() as usize;
+        assert_eq!(max, (3 + 64 + 132 + 5777 + 1) + (1 + 150) + (1 + 33));
+        let small = desc
+            .max_weight_to_satisfy_with_shrincs_sig_size(549)
+            .unwrap()
+            .to_wu() as usize;
+        assert_eq!(small, (3 + 64 + 132 + 548 + 1) + (1 + 150) + (1 + 33));
+        let ecc = mr
+            .weight_to_satisfy_with_keys(548, |key| matches!(key, MrKey::P521Secp256k1(..)))
+            .unwrap()
+            .to_wu() as usize;
+        assert_eq!(ecc, (1 + 197) + (1 + 101) + (1 + 65));
+        let multi_script = 1 + 66 + 1 + 2 + 98 + 1 + 1 + 1;
+        assert_eq!(leaves[2].script.len(), multi_script);
+        let multi = mr
+            .weight_to_satisfy_with_keys(548, |key| key == &keys[2])
+            .unwrap()
+            .to_wu() as usize;
+        // Two elements and the larger signature, of the hybrid key, plus an empty item.
+        assert_eq!(multi, (1 + 197) + 1 + (1 + multi_script) + (1 + 65));
+    }
+
+    #[test]
+    fn secp256k1_hybrid_psbt_finalize() {
+        use bitcoin::{absolute, transaction, Amount, OutPoint, Psbt, Transaction, TxIn, TxOut};
+
+        use crate::psbt::{PsbtExt, PsbtInputExt};
+
+        let s = format!(
+            "mr({{pk_mr(hybrid({},{},{})),multi_mr(2,p521({},{}),p521({},{}))}})",
+            shrincs(1),
+            p521(2),
+            SECP_1,
+            p521(3),
+            SECP_2,
+            p521(4),
+            SECP_3
+        );
+        let desc = Descriptor::<DescriptorPublicKey>::from_str(&s).unwrap();
+        let derived = desc.at_derivation_index(0).unwrap();
+        let spk = derived.script_pubkey();
+        let tx = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn { previous_output: OutPoint::null(), ..Default::default() }],
+            output: vec![TxOut { value: Amount::from_sat(1000), script_pubkey: spk.clone() }],
+        };
+        let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
+        psbt.inputs[0].witness_utxo =
+            Some(TxOut { value: Amount::from_sat(2000), script_pubkey: spk.clone() });
+        psbt.inputs[0]
+            .update_with_descriptor_unchecked(&derived)
+            .unwrap();
+        let mr = match &desc {
+            Descriptor::Mr(mr) => mr,
+            _ => unreachable!(),
+        };
+        let leaves = mr.leaves();
+        assert_eq!(psbt.inputs[0].proprietary.len(), 2);
+        let secp = bitcoin::secp256k1::Secp256k1::verification_only();
+
+        // The PQC leaf, with a signature of 64 + 132 + 548 + 1 bytes.
+        let hybrid = leaves[0].leaf.keys()[0];
+        let sig_key = hybrid.psbt_sig_key(&leaves[0].leaf_hash);
+        assert_eq!(sig_key.key.len(), 147 + 32);
+        let mut pqc = psbt.clone();
+        pqc.inputs[0]
+            .proprietary
+            .insert(sig_key, vec![1; 64 + 132 + 548 + 1]);
+        pqc.finalize_mut(&secp).unwrap();
+        let witness = pqc.inputs[0]
+            .final_script_witness
+            .as_ref()
+            .unwrap()
+            .to_vec();
+        assert_eq!(
+            witness,
+            [
+                vec![1; 745],
+                leaves[0].script.to_bytes(),
+                leaves[0].control_block.clone()
+            ]
+        );
+
+        // The 2-of-2 ECC leaf, one signature with an explicit sighash type and one without. With
+        // only one of them it cannot be finalized.
+        let (k1, k2) = (leaves[1].leaf.keys()[0], leaves[1].leaf.keys()[1]);
+        assert_eq!(k1.psbt_sig_key(&leaves[1].leaf_hash).key.len(), 98 + 32);
+        psbt.inputs[0]
+            .proprietary
+            .insert(k1.psbt_sig_key(&leaves[1].leaf_hash), vec![2; 196]);
+        assert!(psbt.clone().finalize_mut(&secp).is_err());
+        psbt.inputs[0]
+            .proprietary
+            .insert(k2.psbt_sig_key(&leaves[1].leaf_hash), vec![3; 197]);
+        psbt.finalize_mut(&secp).unwrap();
+        let witness = psbt.inputs[0]
+            .final_script_witness
+            .as_ref()
+            .unwrap()
+            .to_vec();
+        // The signature for the first key is the top of the stack.
+        assert_eq!(
+            witness,
+            [
+                vec![3; 197],
+                vec![2; 196],
                 leaves[1].script.to_bytes(),
                 leaves[1].control_block.clone()
             ]
