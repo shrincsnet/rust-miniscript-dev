@@ -35,6 +35,7 @@ jobs:
         with:
           repository: rust-bitcoin/rust-bitcoin-maintainer-tools
           path: maintainer-tools
+          ref: 14355a81560ccf29e2e4c43cbbe662654186f255  # last commit with ci/run_task.sh, removed in d1fb58b
       - name: "Select toolchain"
         uses: dtolnay/rust-toolchain@stable
       - name: "Set dependencies"
@@ -58,6 +59,7 @@ jobs:
         with:
           repository: rust-bitcoin/rust-bitcoin-maintainer-tools
           path: maintainer-tools
+          ref: 14355a81560ccf29e2e4c43cbbe662654186f255  # last commit with ci/run_task.sh, removed in d1fb58b
       - name: "Select toolchain"
         uses: dtolnay/rust-toolchain@v1
         with:
@@ -82,6 +84,7 @@ jobs:
         with:
           repository: rust-bitcoin/rust-bitcoin-maintainer-tools
           path: maintainer-tools
+          ref: 14355a81560ccf29e2e4c43cbbe662654186f255  # last commit with ci/run_task.sh, removed in d1fb58b
       - name: "Select toolchain"
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -107,6 +110,7 @@ jobs:
         with:
           repository: rust-bitcoin/rust-bitcoin-maintainer-tools
           path: maintainer-tools
+          ref: 14355a81560ccf29e2e4c43cbbe662654186f255  # last commit with ci/run_task.sh, removed in d1fb58b
       - name: "Select toolchain"
         uses: dtolnay/rust-toolchain@v1
         with:
@@ -133,6 +137,7 @@ jobs:
         with:
           repository: rust-bitcoin/rust-bitcoin-maintainer-tools
           path: maintainer-tools
+          ref: 14355a81560ccf29e2e4c43cbbe662654186f255  # last commit with ci/run_task.sh, removed in d1fb58b
       - name: "Select toolchain"
         uses: dtolnay/rust-toolchain@stable
       - name: "Set dependencies"
@@ -156,6 +161,7 @@ jobs:
         with:
           repository: rust-bitcoin/rust-bitcoin-maintainer-tools
           path: maintainer-tools
+          ref: 14355a81560ccf29e2e4c43cbbe662654186f255  # last commit with ci/run_task.sh, removed in d1fb58b
       - name: "Select toolchain"
         uses: dtolnay/rust-toolchain@v1
         with:
@@ -180,6 +186,7 @@ jobs:
         with:
           repository: rust-bitcoin/rust-bitcoin-maintainer-tools
           path: maintainer-tools
+          ref: 14355a81560ccf29e2e4c43cbbe662654186f255  # last commit with ci/run_task.sh, removed in d1fb58b
       - name: "Select toolchain"
         uses: dtolnay/rust-toolchain@nightly
       - name: "Set dependencies"
