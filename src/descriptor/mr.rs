@@ -658,7 +658,7 @@ impl MrLeaf {
     /// Parses a leaf script of the leaf version `version` which follows one of the two templates.
     /// Returns `None` for any other script.
     pub fn parse_script(script: &Script, version: MrLeafVersion) -> Option<Self> {
-        let mut instructions = script.instructions_minimal();
+        let mut instructions = script.instructions();
         let mut keys = Vec::new();
         loop {
             let key = match instructions.next()?.ok()? {
@@ -667,7 +667,7 @@ impl MrLeaf {
                         Some(key) => key,
                         // Not a key: this must be the threshold.
                         None => {
-                            let k = script::read_scriptint(bytes.as_bytes()).ok()?;
+                            let k = script::read_scriptint_non_minimal(bytes.as_bytes()).ok()?;
                             return Self::parse_tail(k, keys, instructions);
                         }
                     }
@@ -1777,5 +1777,27 @@ mod tests {
                 leaves[1].control_block.clone()
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod nonminimal_tests {
+    use super::*;
+    use bitcoin::ScriptBuf;
+
+    #[test]
+    fn parse_script_accepts_non_minimal_pushes() {
+        let mut non_minimal_key = vec![0x4c, 0x31];
+        non_minimal_key.extend(std::iter::repeat(0x01).take(49));
+        non_minimal_key.push(0xac);
+        assert!(MrLeaf::parse_script(&ScriptBuf::from_bytes(non_minimal_key), MrLeafVersion::Pqc).is_some());
+
+        let mut non_minimal_thresh = vec![0x31];
+        non_minimal_thresh.extend(std::iter::repeat(0x01).take(49));
+        non_minimal_thresh.push(0xac);
+        non_minimal_thresh.extend([0x31, 0x01]);
+        non_minimal_thresh.extend(std::iter::repeat(0x02).take(48));
+        non_minimal_thresh.extend([0xba, 0x01, 0x01, 0x9c]);
+        assert!(MrLeaf::parse_script(&ScriptBuf::from_bytes(non_minimal_thresh), MrLeafVersion::Pqc).is_some());
     }
 }
