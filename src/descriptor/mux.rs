@@ -426,7 +426,7 @@ impl MuxLeaf<XOnlyPublicKey> {
     /// Parses a leaf script of version `0xc2` which follows one of the two templates with only
     /// SHRINCS and BIP 340 keys. Returns `None` for any other script.
     pub fn parse_script(script: &Script) -> Option<Self> {
-        let mut instructions = script.instructions_minimal();
+        let mut instructions = script.instructions();
         let mut keys = Vec::new();
         loop {
             let key = match instructions.next()?.ok()? {
@@ -435,7 +435,7 @@ impl MuxLeaf<XOnlyPublicKey> {
                         Some(key) => key,
                         // Not a key: this must be the threshold.
                         None => {
-                            let k = script::read_scriptint(bytes.as_bytes()).ok()?;
+                            let k = script::read_scriptint_non_minimal(bytes.as_bytes()).ok()?;
                             return Self::parse_tail(k, keys, instructions);
                         }
                     }
@@ -885,5 +885,25 @@ mod tests {
         assert_eq!(final_witness.to_vec(), witness);
         assert!(psbt.inputs[0].tap_scripts.is_empty());
         let _ = TapLeaf::Mux(&mux);
+    }
+}
+
+#[cfg(test)]
+mod nonminimal_tests {
+    use super::*;
+    use bitcoin::ScriptBuf;
+
+    #[test]
+    fn parse_script_accepts_non_minimal_pushes() {
+        let mut non_minimal_key = vec![0x4c, 0x21, 0x02];
+        non_minimal_key.extend(hex_bytes_g());
+        non_minimal_key.push(0xac);
+        assert!(MuxLeaf::parse_script(&ScriptBuf::from_bytes(non_minimal_key)).is_some());
+    }
+    fn hex_bytes_g() -> [u8; 32] {
+        [
+            0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87, 0x0b, 0x07,
+            0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16, 0xf8, 0x17, 0x98,
+        ]
     }
 }
