@@ -529,6 +529,14 @@ impl<Pk: MiniscriptKey + ToPublicKey> Descriptor<Pk> {
     /// Attempts to produce a non-malleable satisfying witness and scriptSig to spend an
     /// output controlled by the given descriptor; add the data to a given
     /// `TxIn` output.
+    ///
+    /// # Errors
+    ///
+    /// If no satisfaction can be produced this returns an error and leaves `txin` exactly
+    /// as it was: neither `txin.witness` nor `txin.script_sig` is written. A witness or
+    /// scriptSig put there by an earlier attempt is therefore still in place when the
+    /// error reaches the caller; a caller that reuses a `TxIn` across attempts has to
+    /// clear those two fields itself.
     pub fn satisfy<S>(&self, txin: &mut TxIn, satisfier: S) -> Result<(), Error>
     where
         S: Satisfier<Pk>,
@@ -1475,6 +1483,31 @@ mod tests {
                 .push_slice(<&PushBytes>::try_from(ms.encode().to_p2wsh().as_bytes()).unwrap())
                 .into_script()
         );
+    }
+
+    #[test]
+    fn satisfy_failure_leaves_txin_unchanged() {
+        // A satisfier that holds nothing, so satisfaction cannot succeed.
+        struct EmptySat;
+        impl Satisfier<bitcoin::PublicKey> for EmptySat {}
+
+        let pk = bitcoin::PublicKey::from_str(
+            "020202020202020202020202020202020202020202020202020202020202020202",
+        )
+        .unwrap();
+        let wsh = Descriptor::new_wsh(ms_str!("c:pk_k({})", pk)).unwrap();
+
+        // An input that already carries a witness and a scriptSig from an earlier attempt.
+        let mut txin = bitcoin::TxIn {
+            previous_output: bitcoin::OutPoint::default(),
+            script_sig: bitcoin::ScriptBuf::from(vec![0xde, 0xad, 0xbe, 0xef]),
+            sequence: Sequence::from_height(100),
+            witness: Witness::from_slice(&[vec![1u8, 2, 3], vec![4u8]]),
+        };
+        let before = txin.clone();
+
+        wsh.satisfy(&mut txin, EmptySat).unwrap_err();
+        assert_eq!(txin, before, "a failed satisfaction must leave the TxIn exactly as it was");
     }
 
     #[test]
