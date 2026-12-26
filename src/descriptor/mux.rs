@@ -399,11 +399,16 @@ impl<Pk: MiniscriptKey + ToPublicKey> MuxLeaf<Pk> {
             })
             .collect();
 
-        // Keep the `k` smallest signatures; an empty item means "this key does not sign".
+        // Keep the `k` smallest signatures; an empty item means "this key does not sign", so an
+        // empty signature from the satisfier is not counted as one.
         let mut available: Vec<(usize, usize)> = sigs
             .iter()
             .enumerate()
-            .filter_map(|(i, sig)| sig.as_ref().map(|sig| (sig.len(), i)))
+            .filter_map(|(i, sig)| {
+                sig.as_ref()
+                    .filter(|sig| !sig.is_empty())
+                    .map(|sig| (sig.len(), i))
+            })
             .collect();
         if available.len() < self.k() {
             return None;
@@ -790,6 +795,28 @@ mod tests {
         };
         let wit = leaf.satisfy(&sat).unwrap();
         assert_eq!(wit, vec![vec![1u8; 64], vec![], vec![1u8; 64]]);
+    }
+
+    #[test]
+    fn satisfy_ignores_empty_signatures() {
+        let pq = ShrincsPk([5; 48]);
+        let leaf = MuxLeaf::<XOnlyPublicKey>::from_str(&format!(
+            "multi_mux(2,{},shrincs({}),{})",
+            K1, pq, K2
+        ))
+        .unwrap();
+
+        // An empty vector for the SHRINCS key is no signature: the two Schnorr ones are used.
+        let sat = Sigs {
+            schnorr: vec![(xonly(K1), schnorr_sig()), (xonly(K2), schnorr_sig())],
+            shrincs: vec![(pq, vec![])],
+        };
+        let wit = leaf.satisfy(&sat).unwrap();
+        assert_eq!(wit, vec![vec![1u8; 64], vec![], vec![1u8; 64]]);
+
+        // One real signature and one empty vector are fewer than k signatures.
+        let sat = Sigs { schnorr: vec![(xonly(K1), schnorr_sig())], shrincs: vec![(pq, vec![])] };
+        assert_eq!(leaf.satisfy(&sat), None);
     }
 
     #[test]

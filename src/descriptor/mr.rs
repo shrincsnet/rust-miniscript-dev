@@ -633,11 +633,16 @@ impl MrLeaf {
             .map(|key| satisfier.lookup_mr_sig(key, &leaf_hash))
             .collect();
 
-        // Keep the `k` smallest signatures; an empty item means "this key does not sign".
+        // Keep the `k` smallest signatures; an empty item means "this key does not sign", so an
+        // empty signature from the satisfier is not counted as one.
         let mut available: Vec<(usize, usize)> = sigs
             .iter()
             .enumerate()
-            .filter_map(|(i, sig)| sig.as_ref().map(|sig| (sig.len(), i)))
+            .filter_map(|(i, sig)| {
+                sig.as_ref()
+                    .filter(|sig| !sig.is_empty())
+                    .map(|sig| (sig.len(), i))
+            })
             .collect();
         if available.len() < MrLeaf::k(self) {
             return None;
@@ -1339,6 +1344,33 @@ mod tests {
             .unwrap()
             .to_wu() as usize;
         assert_eq!(ecc, (1 + 133) + (1 + 68) + (1 + 65));
+    }
+
+    #[test]
+    fn satisfy_ignores_empty_signatures() {
+        let leaf = MrLeaf::from_str(&format!(
+            "multi_mr(2,shrincs({}),shrincs({}),shrincs({}))",
+            shrincs(1),
+            shrincs(2),
+            shrincs(3)
+        ))
+        .unwrap();
+        let (k1, k2, k3) = (leaf.keys[0].clone(), leaf.keys[1].clone(), leaf.keys[2].clone());
+        let (sig1, sig3) = (vec![0x11u8; 100], vec![0x33u8; 100]);
+
+        // An empty vector for the second key is no signature: the two real ones are used, and
+        // the second key takes an empty item because it does not sign.
+        let sat = Sigs(vec![
+            (k1.clone(), sig1.clone()),
+            (k2.clone(), vec![]),
+            (k3, sig3.clone()),
+        ]);
+        let wit = leaf.satisfy::<bitcoin::PublicKey, _>(&sat).unwrap();
+        assert_eq!(wit, vec![sig3, vec![], sig1.clone()]);
+
+        // One real signature and one empty vector are fewer than k signatures.
+        let sat = Sigs(vec![(k1, sig1), (k2, vec![])]);
+        assert_eq!(leaf.satisfy::<bitcoin::PublicKey, _>(&sat), None);
     }
 
     #[test]
